@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Unit and integration tests for gizwits-openapi Skill CLI and QR renderer."""
+"""Standalone unit tests for gizwits-openapi Skill CLI, QR renderer, and references."""
 
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -17,13 +18,10 @@ from unittest import mock
 
 SKILL_DIR = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = SKILL_DIR / "scripts"
-RELAY_DIR = SKILL_DIR.parent / "vefaas-qr-relay"
 sys.path.insert(0, str(SCRIPTS_DIR))
-sys.path.insert(0, str(RELAY_DIR))
 
 import giz_cli  # noqa: E402
 import qr_render  # noqa: E402
-import server as relay_server  # noqa: E402
 
 
 class GizwitsSkillTests(unittest.TestCase):
@@ -48,9 +46,10 @@ class GizwitsSkillTests(unittest.TestCase):
             data = Path(png_path).read_bytes()
             self.assertTrue(data.startswith(b"\x89PNG\r\n\x1a\n"))
 
-    def test_pow_solver_matches_vefaas_relay_verifier(self) -> None:
+    def test_pow_solver_satisfies_leading_zero_bits(self) -> None:
         pow_ts, pow_nonce = giz_cli.solve_pow(12)
-        self.assertTrue(relay_server.verify_pow(pow_ts, pow_nonce, difficulty=12, window_seconds=120))
+        digest = hashlib.sha256(f"gizwits-ai-relay:v1:{pow_ts}:{pow_nonce}".encode("utf-8")).digest()
+        self.assertTrue(giz_cli._verify_leading_zero_bits(digest, 12))
 
     def test_aes_gcm_roundtrip_and_aad_protection(self) -> None:
         key = secrets.token_bytes(32)
@@ -95,7 +94,7 @@ class GizwitsSkillTests(unittest.TestCase):
                 self.assertTrue(parsed["logged_in"])
                 self.assertEqual(parsed["server"], "api.gizwits.com")
 
-    def test_openapi_call_auth_expired_and_token_redaction(self) -> None:
+    def test_official_openapi_commands_headers_and_summary(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cred_file = Path(tmp) / "credentials.json"
             secret_token = "tok_live_secret_value_999"
@@ -110,33 +109,103 @@ class GizwitsSkillTests(unittest.TestCase):
                     }
                 )
 
-                # Dry-run never hits network and never reveals token
-                buf = io.StringIO()
-                with contextlib.redirect_stdout(buf):
-                    rc = giz_cli.main(["control", "did123", "--attrs", '{"power": true}', "--dry-run"])
-                self.assertEqual(rc, 0)
-                self.assertNotIn(secret_token, buf.getvalue())
-                self.assertIn("/app/control/did123", buf.getvalue())
+                # 1. datapoints --summary hits GET /app/datapoint?product_key=... without user token
+                dp_payload = {
+                    "name": "Demo Lamp",
+                    "product_key": "pk123",
+                    "protocolType": "standard",
+                    "entities": [
+                        {
+                            "attrs": [
+                                {"name": "LED_OnOff", "display_name": "开关", "type": "status_writable", "data_type": "bool"},
+                                {"name": "Brightness", "display_name": "亮度", "type": "status_writable", "data_type": "uint8", "uint_spec": {"min": 0, "max": 100, "ratio": 1, "addition": 0}},
+                            ]
+                        }
+                    ],
+                }
+                captured = {}
 
-                # Path traversal / SSRF blocked
+                def fake_http(method, url, headers=None, body=None, timeout=20.0):
+                    captured.update(method=method, url=url, headers=headers or {}, body=body)
+                    return 200, dp_payload
+
+                with mock.patch.object(giz_cli, "_http_json", side_effect=fake_http):
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        rc = giz_cli.main(["datapoints", "pk123", "--summary"])
+                self.assertEqual(rc, 0)
+                self.assertEqual(captured["method"], "GET")
+                self.assertIn("/app/datapoint?product_key=pk123", captured["url"])
+                self.assertNotIn("X-Gizwits-User-token", captured["headers"])
+                res = json.loads(buf.getvalue())
+                self.assertEqual(res["data"]["datapoint_count"], 2)
+                self.assertEqual(res["data"]["datapoints"][0]["name"], "LED_OnOff")
+
+                # 2. device-logs hits GET /app/devices/{did}/raw_data
+                with mock.patch.object(giz_cli, "_http_json", side_effect=lambda m, u, **kw: (200, {"meta": {"type": "online"}, "objects": []})):
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        rc = giz_cli.main(["device-logs", "did1", "--type", "online", "--start-time", "100", "--end-time", "200"])
+                self.assertEqual(rc, 0)
+
+                # 3. group-control & scene-run dry-run preview
+                for argv, expect_path in (
+                    (["group-control", "grp1", "--attrs", '{"power": false}', "--dry-run"], "/app/group/grp1/control"),
+                    (["scene-run", "scn1", "--dry-run"], "/app/scene/scn1/task"),
+                ):
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        rc = giz_cli.main(argv)
+                    self.assertEqual(rc, 0)
+                    out = buf.getvalue()
+                    self.assertNotIn(secret_token, out)
+                    self.assertIn(expect_path, out)
+
+                # 4. agg-data uses PUT /app/devdata/{did}/agg_data
+                with mock.patch.object(giz_cli, "_http_json", side_effect=fake_http):
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        rc = giz_cli.main(["agg-data", "did1", "--start-ts", "1000", "--end-ts", "2000", "--attrs", "temp", "--aggregator", "avg", "--unit", "hours"])
+                self.assertEqual(rc, 0)
+                self.assertEqual(captured["method"], "PUT")
+                self.assertIn("/app/devdata/did1/agg_data?", captured["url"])
+
+                # 5. Path traversal / SSRF blocked
                 buf = io.StringIO()
                 with contextlib.redirect_stdout(buf):
                     rc = giz_cli.main(["call", "GET", "https://evil.example/steal"])
                 self.assertEqual(rc, 1)
                 self.assertEqual(json.loads(buf.getvalue())["error"], "INVALID_PATH")
 
-                # 9004 triggers structured AUTH_EXPIRED (exit code 2) & redacts echoed token
-                fake_resp = (400, {"error_code": 9004, "error_message": f"invalid token {secret_token}"})
-                with mock.patch.object(giz_cli, "_http_json", return_value=fake_resp):
-                    buf = io.StringIO()
-                    with contextlib.redirect_stdout(buf):
-                        rc = giz_cli.main(["devices"])
-                self.assertEqual(rc, 2)
-                raw = buf.getvalue()
-                self.assertNotIn(secret_token, raw)
-                parsed = json.loads(raw)
-                self.assertEqual(parsed["error"], "AUTH_EXPIRED")
-                self.assertEqual(parsed["error_code"], 9004)
+                # 6. 9006 triggers AUTH_EXPIRED (exit 2) & redacts token; 9020 does NOT falsely trigger AUTH_EXPIRED
+                for err_code, expected_rc, expected_err in ((9006, 2, "AUTH_EXPIRED"), (9020, 1, None)):
+                    fake_resp = (400, {"error_code": err_code, "error_message": f"err {secret_token}"})
+                    with mock.patch.object(giz_cli, "_http_json", return_value=fake_resp):
+                        buf = io.StringIO()
+                        with contextlib.redirect_stdout(buf):
+                            rc = giz_cli.main(["devices"])
+                    self.assertEqual(rc, expected_rc)
+                    raw = buf.getvalue()
+                    self.assertNotIn(secret_token, raw)
+                    if expected_err:
+                        self.assertEqual(json.loads(raw)["error"], expected_err)
+
+    def test_all_reference_files_exist(self) -> None:
+        refs = SKILL_DIR / "references"
+        expected = [
+            "index.md",
+            "users_and_messages.md",
+            "bindings_and_devices.md",
+            "sharing.md",
+            "groups_and_scenes.md",
+            "rules.md",
+            "schedulers.md",
+            "system_and_errors.md",
+        ]
+        for fname in expected:
+            path = refs / fname
+            self.assertTrue(path.is_file(), f"Missing reference file: {fname}")
+            self.assertGreater(path.stat().st_size, 500)
 
 
 if __name__ == "__main__":

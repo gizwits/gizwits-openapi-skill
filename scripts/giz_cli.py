@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Gizwits OpenAPI CLI for Agent Skills.
+"""Gizwits OpenAPI CLI for Agent Skills (full official Gizwits OpenAPI support).
 
 Credentials are obtained via E2E-encrypted QR scan from the Gizwits iOS DemoApp
 and persisted locally with 0600 permissions. Plaintext tokens are NEVER printed
@@ -33,7 +33,8 @@ import qr_render  # noqa: E402
 
 DEFAULT_RELAY_URL = "https://s3j0nm4g8904rgudl1j5l.apigateway-cn-beijing.volceapi.com"
 ALLOWED_GIZWITS_SERVERS = frozenset({"api.gizwits.com", "usapi.gizwits.com", "euapi.gizwits.com"})
-AUTH_EXPIRED_CODES = frozenset({9004, 9006, 9020})
+# Per official Gizwits OpenAPI error table: 9004=token invalid, 9006=token expired
+AUTH_EXPIRED_CODES = frozenset({9004, 9006})
 DEFAULT_CREDENTIALS_PATH = Path.home() / ".config" / "gizwits-skill" / "credentials.json"
 
 
@@ -203,10 +204,10 @@ def _http_json(
     method: str,
     url: str,
     headers: Optional[Dict[str, str]] = None,
-    body: Optional[Dict[str, Any]] = None,
+    body: Optional[Any] = None,
     timeout: float = 15.0,
 ) -> Tuple[int, Any]:
-    req_headers = {"Accept": "application/json", "User-Agent": "gizwits-openapi-skill/1.0"}
+    req_headers = {"Accept": "application/json", "User-Agent": "gizwits-openapi-skill/1.1"}
     if headers:
         req_headers.update(headers)
     raw_body: Optional[bytes] = None
@@ -259,6 +260,39 @@ def redact_secrets(obj: Any, secrets_list: List[str]) -> Any:
     return obj
 
 
+def summarize_datapoints(data: Any) -> Dict[str, Any]:
+    """Extract compact AI-friendly data point definitions from GET /app/datapoint response."""
+    if not isinstance(data, dict):
+        return {"raw": data}
+    attrs_out: List[Dict[str, Any]] = []
+    for entity in data.get("entities", []) or []:
+        if not isinstance(entity, dict):
+            continue
+        for attr in entity.get("attrs", []) or []:
+            if not isinstance(attr, dict):
+                continue
+            item: Dict[str, Any] = {
+                "name": attr.get("name"),
+                "display_name": attr.get("display_name"),
+                "type": attr.get("type"),  # status_writable / status_readonly / alert / fault
+                "data_type": attr.get("data_type"),  # bool / uint8 / uint16 / uint32 / enum / binary
+            }
+            if attr.get("uint_spec") is not None:
+                item["uint_spec"] = attr["uint_spec"]
+            if attr.get("enum") is not None:
+                item["enum"] = attr["enum"]
+            if attr.get("desc"):
+                item["desc"] = attr["desc"]
+            attrs_out.append(item)
+    return {
+        "name": data.get("name"),
+        "product_key": data.get("product_key"),
+        "protocolType": data.get("protocolType"),
+        "datapoint_count": len(attrs_out),
+        "datapoints": attrs_out,
+    }
+
+
 def _print_json(data: Dict[str, Any]) -> None:
     print(json.dumps(data, ensure_ascii=False, indent=2))
 
@@ -274,7 +308,6 @@ def cmd_login(args: argparse.Namespace) -> int:
         _print_json({"ok": False, "error": "INVALID_RELAY", "message": "Invalid relay URL"})
         return 1
 
-    # 1. Read PoW difficulty from /healthz (fallback 16)
     pow_difficulty = 16
     try:
         h_status, h_body = _http_json("GET", f"{relay_url}/healthz", timeout=10)
@@ -315,7 +348,6 @@ def cmd_login(args: argparse.Namespace) -> int:
     expires_at = int(created["expires_at"])
     poll_interval = max(1, int(created.get("poll_interval", 2)))
 
-    # 2. Generate local-only 32B AES-256 key and render QR code
     aes_key = secrets.token_bytes(32)
     qr_uri = build_qr_uri(relay_host, sid, confirm_code, aes_key, expires_at)
     matrix = qr_render.encode_qr(qr_uri, ec_level="L")
@@ -326,10 +358,9 @@ def cmd_login(args: argparse.Namespace) -> int:
     except OSError:
         png_path = ""
 
-    # Display QR + 4-digit pairing code on stderr so humans see it immediately even if stdout is captured.
     out = sys.stderr
     if not args.no_qr_ascii:
-        print("\n" + qr_render.render_terminal_qr(matrix, border=2, invert=True), file=out)
+        print("\n" + qr_render.render_terminal_qr(matrix, border=2, invert=not args.light_terminal), file=out)
     print("\n============================================", file=out)
     print("请打开 Gizwits iOS DemoApp → 设备页右上角「扫一扫」扫描上方二维码", file=out)
     print(f"4 位配对确认码：  {pair_code}", file=out)
@@ -338,7 +369,6 @@ def cmd_login(args: argparse.Namespace) -> int:
     print(f"有效期：{max(1, expires_at - int(time.time()))} 秒（正在等待手机端确认…）", file=out)
     print("============================================\n", file=out, flush=True)
 
-    # 3. Poll until confirmed, expired, or cancelled
     deadline = min(expires_at, int(time.time()) + int(args.timeout)) if args.timeout else expires_at
     poll_headers = {"Authorization": f"Bearer {poll_secret}"}
     try:
@@ -420,9 +450,11 @@ def _call_gizwits_openapi(
     method: str,
     path: str,
     query: Optional[List[Tuple[str, str]]] = None,
-    body: Optional[Dict[str, Any]] = None,
+    body: Optional[Any] = None,
     extra_headers: Optional[Dict[str, str]] = None,
+    include_user_token: bool = True,
     dry_run: bool = False,
+    transform: Optional[Any] = None,
 ) -> int:
     creds = load_credentials()
     if not creds:
@@ -454,18 +486,17 @@ def _call_gizwits_openapi(
                 "url": url,
                 "server": server,
                 "app_id": creds["app_id"],
+                "include_user_token": include_user_token,
                 "body": body,
             }
         )
         return 0
 
-    headers = {
-        "X-Gizwits-Application-Id": str(creds["app_id"]),
-        "X-Gizwits-User-token": str(creds["token"]),
-    }
+    headers: Dict[str, str] = {"X-Gizwits-Application-Id": str(creds["app_id"])}
+    if include_user_token:
+        headers["X-Gizwits-User-token"] = str(creds["token"])
     if extra_headers:
         for k, v in extra_headers.items():
-            # Prevent callers from overriding auth headers to leak token elsewhere
             if k.lower() not in ("x-gizwits-user-token", "host"):
                 headers[k] = v
 
@@ -493,49 +524,161 @@ def _call_gizwits_openapi(
         return 2
 
     ok = (200 <= status < 300) and (err_code in (None, 0))
-    _print_json({"ok": ok, "status": status, "server": server, "data": safe_resp})
+    data_out = transform(safe_resp) if (ok and transform is not None) else safe_resp
+    _print_json({"ok": ok, "status": status, "server": server, "data": data_out})
     return 0 if ok else 1
+
+
+def _parse_control_body(attrs_raw: Optional[str], raw_raw: Optional[str]) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    if attrs_raw and raw_raw:
+        return None, "Specify either --attrs or --raw, not both"
+    if not attrs_raw and not raw_raw:
+        return None, 'Provide --attrs \'{"key": value}\' or --raw \'[...]\''
+    try:
+        if attrs_raw:
+            attrs = json.loads(attrs_raw)
+            if not isinstance(attrs, dict) or not attrs:
+                return None, "--attrs must be a non-empty JSON object"
+            return {"attrs": attrs}, None
+        raw_bytes = json.loads(raw_raw or "")
+        if not isinstance(raw_bytes, list) or not raw_bytes:
+            return None, "--raw must be a non-empty JSON array of integers"
+        return {"raw": raw_bytes}, None
+    except json.JSONDecodeError as exc:
+        return None, str(exc)
 
 
 def cmd_user(_args: argparse.Namespace) -> int:
     return _call_gizwits_openapi("GET", "/app/users")
 
 
+def cmd_messages(args: argparse.Namespace) -> int:
+    query = [("type", str(args.type)), ("limit", str(args.limit)), ("skip", str(args.skip))]
+    return _call_gizwits_openapi("GET", "/app/messages", query=query)
+
+
 def cmd_devices(args: argparse.Namespace) -> int:
     query: List[Tuple[str, str]] = [("limit", str(args.limit)), ("skip", str(args.skip))]
     if args.show_disabled:
         query.append(("show_disabled", "1"))
+    if args.show_proto_ver:
+        query.append(("show_proto_ver", "1"))
     return _call_gizwits_openapi("GET", "/app/bindings", query=query)
+
+
+def cmd_device_detail(args: argparse.Namespace) -> int:
+    did = urllib.parse.quote(args.did.strip(), safe="")
+    return _call_gizwits_openapi("GET", f"/app/devices/{did}")
 
 
 def cmd_device_status(args: argparse.Namespace) -> int:
     did = urllib.parse.quote(args.did.strip(), safe="")
-    return _call_gizwits_openapi("GET", f"/app/devdata/{did}/latest")
+    return _call_gizwits_openapi("GET", f"/app/devdata/{did}/latest", include_user_token=False)
+
+
+def cmd_datapoints(args: argparse.Namespace) -> int:
+    pk = args.product_key.strip()
+    return _call_gizwits_openapi(
+        "GET",
+        "/app/datapoint",
+        query=[("product_key", pk)],
+        include_user_token=False,
+        transform=summarize_datapoints if args.summary else None,
+    )
+
+
+def cmd_device_logs(args: argparse.Namespace) -> int:
+    did = urllib.parse.quote(args.did.strip(), safe="")
+    query = [
+        ("type", args.type),
+        ("start_time", str(args.start_time)),
+        ("end_time", str(args.end_time)),
+        ("limit", str(args.limit)),
+    ]
+    if args.skip:
+        query.append(("skip", str(args.skip)))
+    return _call_gizwits_openapi("GET", f"/app/devices/{did}/raw_data", query=query)
 
 
 def cmd_control(args: argparse.Namespace) -> int:
     did = urllib.parse.quote(args.did.strip(), safe="")
-    if args.attrs and args.raw:
-        _print_json({"ok": False, "error": "INVALID_ARGS", "message": "Specify either --attrs or --raw, not both"})
-        return 1
-    if not args.attrs and not args.raw:
-        _print_json({"ok": False, "error": "INVALID_ARGS", "message": "Provide --attrs '{\"key\": value}' or --raw '[...]'"} )
-        return 1
-    try:
-        if args.attrs:
-            attrs = json.loads(args.attrs)
-            if not isinstance(attrs, dict) or not attrs:
-                raise ValueError("--attrs must be a non-empty JSON object")
-            body: Dict[str, Any] = {"attrs": attrs}
-        else:
-            raw_bytes = json.loads(args.raw)
-            if not isinstance(raw_bytes, list) or not raw_bytes:
-                raise ValueError("--raw must be a non-empty JSON array of byte integers")
-            body = {"raw": raw_bytes}
-    except (json.JSONDecodeError, ValueError) as exc:
-        _print_json({"ok": False, "error": "INVALID_JSON", "message": str(exc)})
+    body, err = _parse_control_body(args.attrs, args.raw)
+    if err:
+        _print_json({"ok": False, "error": "INVALID_ARGS", "message": err})
         return 1
     return _call_gizwits_openapi("POST", f"/app/control/{did}", body=body, dry_run=args.dry_run)
+
+
+def cmd_agg_data(args: argparse.Namespace) -> int:
+    did = urllib.parse.quote(args.did.strip(), safe="")
+    query = [
+        ("start_ts", str(args.start_ts)),
+        ("end_ts", str(args.end_ts)),
+        ("attrs", args.attrs),
+        ("aggregator", args.aggregator),
+        ("unit", args.unit),
+    ]
+    return _call_gizwits_openapi("PUT", f"/app/devdata/{did}/agg_data", query=query)
+
+
+def cmd_sharing(args: argparse.Namespace) -> int:
+    query: List[Tuple[str, str]] = [
+        ("sharing_type", str(args.sharing_type)),
+        ("limit", str(args.limit)),
+        ("skip", str(args.skip)),
+    ]
+    if args.status is not None:
+        query.append(("status", str(args.status)))
+    if args.did:
+        query.append(("did", args.did.strip()))
+    return _call_gizwits_openapi("GET", "/app/sharing", query=query)
+
+
+def cmd_groups(_args: argparse.Namespace) -> int:
+    return _call_gizwits_openapi("GET", "/app/group")
+
+
+def cmd_group_devices(args: argparse.Namespace) -> int:
+    gid = urllib.parse.quote(args.group_id.strip(), safe="")
+    return _call_gizwits_openapi("GET", f"/app/group/{gid}/devices")
+
+
+def cmd_group_control(args: argparse.Namespace) -> int:
+    gid = urllib.parse.quote(args.group_id.strip(), safe="")
+    body, err = _parse_control_body(args.attrs, args.raw)
+    if err:
+        _print_json({"ok": False, "error": "INVALID_ARGS", "message": err})
+        return 1
+    return _call_gizwits_openapi("POST", f"/app/group/{gid}/control", body=body, dry_run=args.dry_run)
+
+
+def cmd_scenes(_args: argparse.Namespace) -> int:
+    return _call_gizwits_openapi("GET", "/app/scene")
+
+
+def cmd_scene_run(args: argparse.Namespace) -> int:
+    sid = urllib.parse.quote(args.scene_id.strip(), safe="")
+    return _call_gizwits_openapi("POST", f"/app/scene/{sid}/task", dry_run=args.dry_run)
+
+
+def cmd_rules(args: argparse.Namespace) -> int:
+    query = [("limit", str(args.limit)), ("skip", str(args.skip))]
+    return _call_gizwits_openapi("GET", "/app/rules", query=query)
+
+
+def cmd_schedulers(args: argparse.Namespace) -> int:
+    query: List[Tuple[str, str]] = [("limit", str(args.limit)), ("skip", str(args.skip))]
+    if args.did:
+        query.append(("did", args.did.strip()))
+    if args.group_id:
+        query.append(("group_id", args.group_id.strip()))
+    if args.scene_id:
+        query.append(("scene_id", args.scene_id.strip()))
+    return _call_gizwits_openapi("GET", "/app/common_scheduler", query=query)
+
+
+def cmd_api_version(_args: argparse.Namespace) -> int:
+    return _call_gizwits_openapi("GET", "/status", include_user_token=False)
 
 
 def cmd_call(args: argparse.Namespace) -> int:
@@ -555,14 +698,11 @@ def cmd_call(args: argparse.Namespace) -> int:
         k, v = item.split(":", 1)
         extra_headers[k.strip()] = v.strip()
 
-    body: Optional[Dict[str, Any]] = None
+    body: Optional[Any] = None
     if args.json:
         try:
-            parsed = json.loads(args.json)
-            if not isinstance(parsed, dict):
-                raise ValueError("--json root must be an object")
-            body = parsed
-        except (json.JSONDecodeError, ValueError) as exc:
+            body = json.loads(args.json)
+        except json.JSONDecodeError as exc:
             _print_json({"ok": False, "error": "INVALID_JSON", "message": str(exc)})
             return 1
 
@@ -572,6 +712,7 @@ def cmd_call(args: argparse.Namespace) -> int:
         query=query or None,
         body=body,
         extra_headers=extra_headers or None,
+        include_user_token=not args.no_user_token,
         dry_run=args.dry_run,
     )
 
@@ -587,41 +728,115 @@ def build_parser() -> argparse.ArgumentParser:
     p_login.add_argument("--png-out", help="Path to write QR PNG (default: /tmp/gizwits-ai-login-qr.png)")
     p_login.add_argument("--timeout", type=int, default=180, help="Max wait seconds (default: 180)")
     p_login.add_argument("--no-qr-ascii", action="store_true", help="Skip printing ASCII QR to terminal")
+    p_login.add_argument("--light-terminal", action="store_true", help="Use non-inverted blocks for light terminal backgrounds")
     p_login.add_argument("--allow-http", action="store_true", help="Allow http:// relay URL (local tests only)")
     p_login.set_defaults(func=cmd_login)
 
-    p_status = sub.add_parser("status", help="Show current login status without revealing token")
-    p_status.set_defaults(func=cmd_status)
+    sub.add_parser("status", help="Show current login status without revealing token").set_defaults(func=cmd_status)
+    sub.add_parser("logout", help="Delete local credentials").set_defaults(func=cmd_logout)
+    sub.add_parser("user", help="Fetch current user profile (GET /app/users)").set_defaults(func=cmd_user)
 
-    p_logout = sub.add_parser("logout", help="Delete local credentials")
-    p_logout.set_defaults(func=cmd_logout)
-
-    p_user = sub.add_parser("user", help="Fetch current user profile (GET /app/users)")
-    p_user.set_defaults(func=cmd_user)
+    p_msg = sub.add_parser("messages", help="List message center items (GET /app/messages)")
+    p_msg.add_argument("--type", type=int, default=1, choices=[0, 1], help="0=system message, 1=device sharing")
+    p_msg.add_argument("--limit", type=int, default=20)
+    p_msg.add_argument("--skip", type=int, default=0)
+    p_msg.set_defaults(func=cmd_messages)
 
     p_dev = sub.add_parser("devices", help="List bound devices (GET /app/bindings)")
     p_dev.add_argument("--limit", type=int, default=20)
     p_dev.add_argument("--skip", type=int, default=0)
     p_dev.add_argument("--show-disabled", action="store_true")
+    p_dev.add_argument("--show-proto-ver", action="store_true")
     p_dev.set_defaults(func=cmd_devices)
+
+    p_dd = sub.add_parser("device-detail", help="Get device details (GET /app/devices/{did})")
+    p_dd.add_argument("did", help="Device ID (did)")
+    p_dd.set_defaults(func=cmd_device_detail)
 
     p_ds = sub.add_parser("device-status", help="Get device latest data points (GET /app/devdata/{did}/latest)")
     p_ds.add_argument("did", help="Device ID (did)")
     p_ds.set_defaults(func=cmd_device_status)
 
+    p_dp = sub.add_parser("datapoints", help="Get product data point schema (GET /app/datapoint)")
+    p_dp.add_argument("product_key", help="Product key (32-char hex)")
+    p_dp.add_argument("--summary", action="store_true", help="Return compact data point list without UI layout metadata")
+    p_dp.set_defaults(func=cmd_datapoints)
+
+    p_logs = sub.add_parser("device-logs", help="Get device communication or online/offline logs (GET /app/devices/{did}/raw_data)")
+    p_logs.add_argument("did", help="Device ID (did)")
+    p_logs.add_argument("--type", required=True, choices=["cmd", "online"], help="cmd=communication log, online=online/offline")
+    p_logs.add_argument("--start-time", required=True, type=int, help="Start Unix timestamp (seconds)")
+    p_logs.add_argument("--end-time", required=True, type=int, help="End Unix timestamp (seconds)")
+    p_logs.add_argument("--limit", type=int, default=20, help="Max 100")
+    p_logs.add_argument("--skip", type=int, default=0)
+    p_logs.set_defaults(func=cmd_device_logs)
+
     p_ctl = sub.add_parser("control", help="Send device control command (POST /app/control/{did})")
     p_ctl.add_argument("did", help="Device ID (did)")
     p_ctl.add_argument("--attrs", help='Data point JSON object, e.g. \'{"power": true}\'')
-    p_ctl.add_argument("--raw", help="Raw byte array JSON, e.g. '[16, 1, 2]'")
+    p_ctl.add_argument("--raw", help="Raw byte array JSON, e.g. '[97, 98, 99]'")
     p_ctl.add_argument("--dry-run", action="store_true", help="Preview request without sending")
     p_ctl.set_defaults(func=cmd_control)
 
-    p_call = sub.add_parser("call", help="Call any Gizwits OpenAPI endpoint")
+    p_agg = sub.add_parser("agg-data", help="Get aggregated numeric data point stats (PUT /app/devdata/{did}/agg_data)")
+    p_agg.add_argument("did", help="Device ID (did)")
+    p_agg.add_argument("--start-ts", required=True, type=int, help="Start timestamp (milliseconds)")
+    p_agg.add_argument("--end-ts", required=True, type=int, help="End timestamp (milliseconds)")
+    p_agg.add_argument("--attrs", required=True, help="Comma-separated numeric datapoint names")
+    p_agg.add_argument("--aggregator", required=True, choices=["sum", "avg", "max", "min"])
+    p_agg.add_argument("--unit", required=True, choices=["hours", "day", "weeks", "months"])
+    p_agg.set_defaults(func=cmd_agg_data)
+
+    p_sh = sub.add_parser("sharing", help="List device sharing invitations (GET /app/sharing)")
+    p_sh.add_argument("--sharing-type", type=int, required=True, choices=[0, 1], help="0=shared by me, 1=shared to me")
+    p_sh.add_argument("--status", type=int, choices=[0, 1, 2, 3], help="0=pending, 1=accepted, 2=rejected, 3=cancelled")
+    p_sh.add_argument("--did", help="Filter by Device ID")
+    p_sh.add_argument("--limit", type=int, default=20)
+    p_sh.add_argument("--skip", type=int, default=0)
+    p_sh.set_defaults(func=cmd_sharing)
+
+    sub.add_parser("groups", help="List device groups (GET /app/group)").set_defaults(func=cmd_groups)
+
+    p_gd = sub.add_parser("group-devices", help="List devices in a group (GET /app/group/{id}/devices)")
+    p_gd.add_argument("group_id", help="Group ID")
+    p_gd.set_defaults(func=cmd_group_devices)
+
+    p_gc = sub.add_parser("group-control", help="Control all devices in a group (POST /app/group/{id}/control)")
+    p_gc.add_argument("group_id", help="Group ID")
+    p_gc.add_argument("--attrs", help='Data point JSON object, e.g. \'{"power": true}\'')
+    p_gc.add_argument("--raw", help="Raw byte array JSON")
+    p_gc.add_argument("--dry-run", action="store_true", help="Preview request without sending")
+    p_gc.set_defaults(func=cmd_group_control)
+
+    sub.add_parser("scenes", help="List user scenes (GET /app/scene)").set_defaults(func=cmd_scenes)
+
+    p_sr = sub.add_parser("scene-run", help="Execute a user scene (POST /app/scene/{id}/task)")
+    p_sr.add_argument("scene_id", help="Scene ID")
+    p_sr.add_argument("--dry-run", action="store_true", help="Preview request without sending")
+    p_sr.set_defaults(func=cmd_scene_run)
+
+    p_ru = sub.add_parser("rules", help="List device linkage rules (GET /app/rules)")
+    p_ru.add_argument("--limit", type=int, default=20)
+    p_ru.add_argument("--skip", type=int, default=0)
+    p_ru.set_defaults(func=cmd_rules)
+
+    p_sc = sub.add_parser("schedulers", help="List common schedulers (GET /app/common_scheduler)")
+    p_sc.add_argument("--did", help="Filter by Device ID")
+    p_sc.add_argument("--group-id", help="Filter by Group ID")
+    p_sc.add_argument("--scene-id", help="Filter by Scene ID")
+    p_sc.add_argument("--limit", type=int, default=20)
+    p_sc.add_argument("--skip", type=int, default=0)
+    p_sc.set_defaults(func=cmd_schedulers)
+
+    sub.add_parser("api-version", help="Query Gizwits OpenAPI service version (GET /status)").set_defaults(func=cmd_api_version)
+
+    p_call = sub.add_parser("call", help="Call any of the 62 official Gizwits OpenAPI endpoints")
     p_call.add_argument("method", choices=["GET", "POST", "PUT", "DELETE", "PATCH", "get", "post", "put", "delete", "patch"])
     p_call.add_argument("path", help="OpenAPI path starting with '/', e.g. /app/bindings")
     p_call.add_argument("--query", action="append", help="Query parameter k=v (repeatable)")
-    p_call.add_argument("--json", help="JSON object request body")
+    p_call.add_argument("--json", help="JSON request body (object or array)")
     p_call.add_argument("--header", action="append", help="Additional header Key:Value (repeatable)")
+    p_call.add_argument("--no-user-token", action="store_true", help="Omit X-Gizwits-User-token header")
     p_call.add_argument("--dry-run", action="store_true", help="Preview request without sending")
     p_call.set_defaults(func=cmd_call)
 
