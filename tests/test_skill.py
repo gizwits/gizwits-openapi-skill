@@ -41,10 +41,102 @@ class GizwitsSkillTests(unittest.TestCase):
         term = qr_render.render_terminal_qr(mat_l, border=2, invert=True)
         self.assertTrue(len(term.splitlines()) >= 25)
         with tempfile.TemporaryDirectory() as tmp:
-            png_path = os.path.join(tmp, "qr.png")
-            qr_render.write_qr_png(mat_l, png_path, scale=6, border=4)
-            data = Path(png_path).read_bytes()
-            self.assertTrue(data.startswith(b"\x89PNG\r\n\x1a\n"))
+            plain_png = os.path.join(tmp, "qr_plain.png")
+            code_png = os.path.join(tmp, "qr_with_code.png")
+            w1, h1 = qr_render.write_qr_png(mat_l, plain_png, scale=6, border=4)
+            w2, h2 = qr_render.write_qr_png(mat_l, code_png, scale=6, border=4, pair_code="4829")
+            self.assertEqual(w1, h1)
+            self.assertEqual(w2, w1)
+            self.assertGreater(h2, h1 + 50)
+            self.assertTrue(Path(plain_png).read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+            self.assertTrue(Path(code_png).read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+
+    def test_qr_mode_auto_resolution_for_tty_and_non_tty(self) -> None:
+        self.assertEqual(giz_cli.resolve_qr_mode("auto", is_tty=True), ("terminal", True, False))
+        self.assertEqual(giz_cli.resolve_qr_mode("auto", png_out="/tmp/a.png", is_tty=True), ("both", True, True))
+        self.assertEqual(giz_cli.resolve_qr_mode("auto", is_tty=False), ("image", False, True))
+        self.assertEqual(giz_cli.resolve_qr_mode("terminal", is_tty=False), ("terminal", True, False))
+        self.assertEqual(giz_cli.resolve_qr_mode("image", is_tty=True), ("image", False, True))
+        self.assertEqual(giz_cli.resolve_qr_mode("both", is_tty=False), ("both", True, True))
+
+    def test_login_start_only_and_wait_flow_hides_secrets_and_cleans_up(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cred_file = Path(tmp) / "credentials.json"
+            png_file = Path(tmp) / "login.png"
+            sid = "sid_0123456789abcdef1234"
+            poll_secret = "poll_secret_do_not_expose_999"
+            confirm_code = "cc_0123456789abcdef1234"
+            pair_code = "5931"
+            secret_token = "tok_end_to_end_secret_777"
+            expires_at = 2_000_000_000
+
+            with mock.patch.dict(os.environ, {"GIZWITS_CREDENTIALS_PATH": str(cred_file)}):
+                def fake_start_http(method, url, headers=None, body=None, timeout=15.0):
+                    if url.endswith("/healthz"):
+                        return 200, {"ok": True, "pow_difficulty": 0}
+                    if url.endswith("/v1/sessions"):
+                        return 201, {
+                            "sid": sid,
+                            "poll_secret": poll_secret,
+                            "confirm_code": confirm_code,
+                            "pair_code": pair_code,
+                            "expires_at": expires_at,
+                            "poll_interval": 1,
+                        }
+                    raise AssertionError(f"Unexpected call: {method} {url}")
+
+                with mock.patch.object(giz_cli, "_http_json", side_effect=fake_start_http):
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        rc = giz_cli.main(["login", "--start-only", "--qr-mode", "image", "--png-out", str(png_file)])
+                self.assertEqual(rc, 0)
+                start_raw = buf.getvalue()
+                self.assertNotIn(poll_secret, start_raw)
+                start_out = json.loads(start_raw)
+                self.assertEqual(start_out["status"], "pending")
+                self.assertEqual(start_out["pair_code"], pair_code)
+                self.assertEqual(start_out["qr_image"], str(png_file))
+                self.assertNotIn("qr_terminal", start_out)
+                self.assertTrue(png_file.is_file())
+
+                pending_file = giz_cli.pending_login_path()
+                self.assertEqual(stat.S_IMODE(pending_file.stat().st_mode), 0o600)
+                pending = giz_cli.load_pending_login()
+                assert pending is not None
+                aes_key = giz_cli.b64u_decode(pending["aes_key_b64u"])
+                encrypted = giz_cli.aes_gcm_encrypt(
+                    json.dumps(
+                        {
+                            "v": 1,
+                            "uid": "uid_demo_123456",
+                            "token": secret_token,
+                            "app_id": "42a7563f305342ae805cbb21d968a0ce",
+                            "server": "api.gizwits.com",
+                            "anonymous": False,
+                            "product_keys": [],
+                            "issued_at": 1764750000,
+                        }
+                    ).encode("utf-8"),
+                    aes_key,
+                    sid,
+                    pair_code,
+                )
+
+                with mock.patch.object(
+                    giz_cli,
+                    "_http_json",
+                    return_value=(200, {"status": "confirmed", "payload": encrypted}),
+                ):
+                    buf2 = io.StringIO()
+                    with contextlib.redirect_stdout(buf2):
+                        rc2 = giz_cli.main(["login", "--wait", "--timeout", "10"])
+                self.assertEqual(rc2, 0)
+                wait_raw = buf2.getvalue()
+                self.assertNotIn(secret_token, wait_raw)
+                self.assertTrue(json.loads(wait_raw)["logged_in"])
+                self.assertFalse(pending_file.exists())
+                self.assertFalse(png_file.exists())
+                self.assertTrue(cred_file.is_file())
 
     def test_pow_solver_satisfies_leading_zero_bits(self) -> None:
         pow_ts, pow_nonce = giz_cli.solve_pow(12)

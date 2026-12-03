@@ -70,15 +70,18 @@ def credentials_path() -> Path:
     return DEFAULT_CREDENTIALS_PATH
 
 
-def save_credentials(creds: Dict[str, Any], path: Optional[Path] = None) -> Path:
-    target = path or credentials_path()
+def pending_login_path() -> Path:
+    return credentials_path().with_name("pending_login.json")
+
+
+def _write_secure_json(target: Path, payload: Dict[str, Any]) -> Path:
     target.parent.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(target.parent, stat.S_IRWXU)
     except OSError:
         pass
-    raw = (json.dumps(creds, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    fd, tmp_name = tempfile.mkstemp(prefix=".cred-", dir=str(target.parent))
+    raw = (json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=".sec-", dir=str(target.parent))
     try:
         os.fchmod(fd, stat.S_IRUSR | stat.S_IWUSR)
         os.write(fd, raw)
@@ -95,6 +98,63 @@ def save_credentials(creds: Dict[str, Any], path: Optional[Path] = None) -> Path
             except OSError:
                 pass
     return target
+
+
+def save_credentials(creds: Dict[str, Any], path: Optional[Path] = None) -> Path:
+    return _write_secure_json(path or credentials_path(), creds)
+
+
+def save_pending_login(pending: Dict[str, Any], path: Optional[Path] = None) -> Path:
+    return _write_secure_json(path or pending_login_path(), pending)
+
+
+def load_pending_login(path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
+    target = path or pending_login_path()
+    if not target.is_file():
+        return None
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def clear_pending_login(keep_png: bool = False, path: Optional[Path] = None) -> None:
+    target = path or pending_login_path()
+    pending = load_pending_login(target)
+    if pending and not keep_png:
+        png = pending.get("png_path")
+        if isinstance(png, str) and png and os.path.isfile(png):
+            try:
+                os.unlink(png)
+            except OSError:
+                pass
+    if target.exists():
+        try:
+            target.unlink()
+        except OSError:
+            pass
+
+
+def resolve_qr_mode(
+    requested_mode: str,
+    png_out: Optional[str] = None,
+    no_qr_ascii: bool = False,
+    is_tty: Optional[bool] = None,
+) -> Tuple[str, bool, bool]:
+    """Return `(effective_mode, show_terminal, write_image)`."""
+    if no_qr_ascii and requested_mode == "auto":
+        return "image", False, True
+    if requested_mode == "terminal":
+        return "terminal", True, bool(png_out)
+    if requested_mode == "image":
+        return "image", False, True
+    if requested_mode == "both":
+        return "both", True, True
+    tty = (sys.stderr.isatty() or sys.stdout.isatty()) if is_tty is None else is_tty
+    if tty:
+        return ("both" if png_out else "terminal"), True, bool(png_out)
+    return "image", False, True
 
 
 def load_credentials(path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
@@ -297,7 +357,111 @@ def _print_json(data: Dict[str, Any]) -> None:
     print(json.dumps(data, ensure_ascii=False, indent=2))
 
 
+def _poll_until_confirmed(
+    relay_url: str,
+    sid: str,
+    poll_secret: str,
+    aes_key: bytes,
+    pair_code: str,
+    expires_at: int,
+    poll_interval: int,
+    timeout: Optional[int],
+    png_path: str = "",
+    keep_png: bool = False,
+) -> int:
+    deadline = min(expires_at, int(time.time()) + int(timeout)) if timeout else expires_at
+    poll_headers = {"Authorization": f"Bearer {poll_secret}"}
+
+    def _cleanup_png() -> None:
+        if png_path and not keep_png and os.path.isfile(png_path):
+            try:
+                os.unlink(png_path)
+            except OSError:
+                pass
+
+    try:
+        while time.time() < deadline:
+            p_status, polled = _http_json("GET", f"{relay_url}/v1/sessions/{sid}/poll", headers=poll_headers, timeout=15)
+            if p_status == 200 and isinstance(polled, dict):
+                if polled.get("status") == "confirmed" and isinstance(polled.get("payload"), dict):
+                    plaintext = aes_gcm_decrypt(polled["payload"], aes_key, sid, pair_code)
+                    creds = json.loads(plaintext.decode("utf-8"))
+                    if not isinstance(creds, dict) or not creds.get("token") or not creds.get("uid") or not creds.get("app_id"):
+                        _print_json({"ok": False, "error": "INVALID_DECRYPTED_CREDENTIALS"})
+                        return 1
+                    if creds.get("server") not in ALLOWED_GIZWITS_SERVERS:
+                        _print_json({"ok": False, "error": "INVALID_SERVER_REGION"})
+                        return 1
+                    creds["authorized_at"] = int(time.time())
+                    saved_path = save_credentials(creds)
+                    clear_pending_login(keep_png=keep_png)
+                    _cleanup_png()
+                    summary = safe_credential_summary(creds)
+                    summary["ok"] = True
+                    summary["credentials_file"] = str(saved_path)
+                    _print_json(summary)
+                    return 0
+                time.sleep(poll_interval)
+                continue
+            if p_status == 404:
+                clear_pending_login(keep_png=keep_png)
+                _cleanup_png()
+                _print_json({"ok": False, "error": "SESSION_EXPIRED", "message": "扫码会话已过期或被取消，请重新执行 login。"})
+                return 1
+            if p_status == 429:
+                time.sleep(poll_interval * 2)
+                continue
+            _print_json({"ok": False, "error": "POLL_FAILED", "status": p_status, "detail": polled})
+            return 1
+    except KeyboardInterrupt:
+        try:
+            _http_json("DELETE", f"{relay_url}/v1/sessions/{sid}", headers=poll_headers, timeout=5)
+        except Exception:
+            pass
+        clear_pending_login(keep_png=keep_png)
+        _cleanup_png()
+        _print_json({"ok": False, "error": "CANCELLED", "message": "用户已取消扫码登录。"})
+        return 130
+
+    try:
+        _http_json("DELETE", f"{relay_url}/v1/sessions/{sid}", headers=poll_headers, timeout=5)
+    except Exception:
+        pass
+    clear_pending_login(keep_png=keep_png)
+    _cleanup_png()
+    _print_json({"ok": False, "error": "TIMEOUT", "message": "等待扫码超时，请重新执行 login。"})
+    return 1
+
+
 def cmd_login(args: argparse.Namespace) -> int:
+    if args.wait and args.start_only:
+        _print_json({"ok": False, "error": "INVALID_ARGS", "message": "Cannot combine --start-only and --wait"})
+        return 1
+
+    if args.wait:
+        pending = load_pending_login()
+        if not pending or not pending.get("sid") or not pending.get("poll_secret") or not pending.get("aes_key_b64u"):
+            _print_json(
+                {
+                    "ok": False,
+                    "error": "NO_PENDING_LOGIN",
+                    "message": "没有待确认的扫码会话，请先执行 `login --start-only`。",
+                }
+            )
+            return 1
+        return _poll_until_confirmed(
+            relay_url=str(pending["relay_url"]),
+            sid=str(pending["sid"]),
+            poll_secret=str(pending["poll_secret"]),
+            aes_key=b64u_decode(str(pending["aes_key_b64u"])),
+            pair_code=str(pending["pair_code"]),
+            expires_at=int(pending["expires_at"]),
+            poll_interval=max(1, int(pending.get("poll_interval", 2))),
+            timeout=args.timeout,
+            png_path=str(pending.get("png_path", "")),
+            keep_png=args.keep_png,
+        )
+
     relay_url = (args.relay or os.environ.get("GIZWITS_RELAY_URL") or DEFAULT_RELAY_URL).rstrip("/")
     parsed = urllib.parse.urlparse(relay_url)
     if parsed.scheme != "https" and not args.allow_http:
@@ -352,69 +516,74 @@ def cmd_login(args: argparse.Namespace) -> int:
     qr_uri = build_qr_uri(relay_host, sid, confirm_code, aes_key, expires_at)
     matrix = qr_render.encode_qr(qr_uri, ec_level="L")
 
-    png_path = args.png_out or "/tmp/gizwits-ai-login-qr.png"
-    try:
-        qr_render.write_qr_png(matrix, png_path, scale=8, border=4)
-    except OSError:
-        png_path = ""
+    effective_mode, show_terminal, write_image = resolve_qr_mode(
+        requested_mode=args.qr_mode,
+        png_out=args.png_out,
+        no_qr_ascii=args.no_qr_ascii,
+    )
+
+    qr_terminal = qr_render.render_terminal_qr(matrix, border=2, invert=not args.light_terminal) if show_terminal else ""
+    png_path = ""
+    if write_image:
+        target_png = args.png_out or "/tmp/gizwits-ai-login-qr.png"
+        try:
+            qr_render.write_qr_png(matrix, target_png, scale=8, border=4, pair_code=pair_code)
+            png_path = target_png
+        except OSError:
+            png_path = ""
+
+    if args.start_only:
+        save_pending_login(
+            {
+                "relay_url": relay_url,
+                "sid": sid,
+                "poll_secret": poll_secret,
+                "aes_key_b64u": b64u_encode(aes_key),
+                "pair_code": pair_code,
+                "expires_at": expires_at,
+                "poll_interval": poll_interval,
+                "png_path": png_path,
+            }
+        )
+        result: Dict[str, Any] = {
+            "ok": True,
+            "status": "pending",
+            "qr_mode": effective_mode,
+            "pair_code": pair_code,
+            "expires_at": expires_at,
+            "ttl": max(1, expires_at - int(time.time())),
+            "next_command": "python3 scripts/giz_cli.py login --wait",
+        }
+        if show_terminal:
+            result["qr_terminal"] = qr_terminal
+        if png_path:
+            result["qr_image"] = png_path
+        _print_json(result)
+        return 0
 
     out = sys.stderr
-    if not args.no_qr_ascii:
-        print("\n" + qr_render.render_terminal_qr(matrix, border=2, invert=not args.light_terminal), file=out)
+    if show_terminal:
+        print("\n" + qr_terminal, file=out)
     print("\n============================================", file=out)
-    print("请打开 Gizwits iOS DemoApp → 设备页右上角「扫一扫」扫描上方二维码", file=out)
+    print("请打开 Gizwits iOS DemoApp → 设备页右上角「扫一扫」扫描二维码", file=out)
     print(f"4 位配对确认码：  {pair_code}", file=out)
     if png_path:
-        print(f"二维码图片已保存： {png_path}", file=out)
+        print(f"二维码图片（已内置配对码）： {png_path}", file=out)
     print(f"有效期：{max(1, expires_at - int(time.time()))} 秒（正在等待手机端确认…）", file=out)
     print("============================================\n", file=out, flush=True)
 
-    deadline = min(expires_at, int(time.time()) + int(args.timeout)) if args.timeout else expires_at
-    poll_headers = {"Authorization": f"Bearer {poll_secret}"}
-    try:
-        while time.time() < deadline:
-            p_status, polled = _http_json("GET", f"{relay_url}/v1/sessions/{sid}/poll", headers=poll_headers, timeout=15)
-            if p_status == 200 and isinstance(polled, dict):
-                if polled.get("status") == "confirmed" and isinstance(polled.get("payload"), dict):
-                    plaintext = aes_gcm_decrypt(polled["payload"], aes_key, sid, pair_code)
-                    creds = json.loads(plaintext.decode("utf-8"))
-                    if not isinstance(creds, dict) or not creds.get("token") or not creds.get("uid") or not creds.get("app_id"):
-                        _print_json({"ok": False, "error": "INVALID_DECRYPTED_CREDENTIALS"})
-                        return 1
-                    if creds.get("server") not in ALLOWED_GIZWITS_SERVERS:
-                        _print_json({"ok": False, "error": "INVALID_SERVER_REGION"})
-                        return 1
-                    creds["authorized_at"] = int(time.time())
-                    saved_path = save_credentials(creds)
-                    summary = safe_credential_summary(creds)
-                    summary["ok"] = True
-                    summary["credentials_file"] = str(saved_path)
-                    _print_json(summary)
-                    return 0
-                time.sleep(poll_interval)
-                continue
-            if p_status == 404:
-                _print_json({"ok": False, "error": "SESSION_EXPIRED", "message": "扫码会话已过期或被取消，请重新执行 login。"})
-                return 1
-            if p_status == 429:
-                time.sleep(poll_interval * 2)
-                continue
-            _print_json({"ok": False, "error": "POLL_FAILED", "status": p_status, "detail": polled})
-            return 1
-    except KeyboardInterrupt:
-        try:
-            _http_json("DELETE", f"{relay_url}/v1/sessions/{sid}", headers=poll_headers, timeout=5)
-        except Exception:
-            pass
-        _print_json({"ok": False, "error": "CANCELLED", "message": "用户已取消扫码登录。"})
-        return 130
-
-    try:
-        _http_json("DELETE", f"{relay_url}/v1/sessions/{sid}", headers=poll_headers, timeout=5)
-    except Exception:
-        pass
-    _print_json({"ok": False, "error": "TIMEOUT", "message": "等待扫码超时，请重新执行 login。"})
-    return 1
+    return _poll_until_confirmed(
+        relay_url=relay_url,
+        sid=sid,
+        poll_secret=poll_secret,
+        aes_key=aes_key,
+        pair_code=pair_code,
+        expires_at=expires_at,
+        poll_interval=poll_interval,
+        timeout=args.timeout,
+        png_path=png_path,
+        keep_png=args.keep_png,
+    )
 
 
 def cmd_status(_args: argparse.Namespace) -> int:
@@ -725,9 +894,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_login.add_argument("--relay", help=f"Relay base URL (default: {DEFAULT_RELAY_URL})")
     p_login.add_argument("--client-name", help="Display name shown on DemoApp confirmation screen")
     p_login.add_argument("--relay-key", help="Optional X-Relay-Key if enabled on veFaaS")
-    p_login.add_argument("--png-out", help="Path to write QR PNG (default: /tmp/gizwits-ai-login-qr.png)")
+    p_login.add_argument(
+        "--qr-mode",
+        default="auto",
+        choices=["auto", "terminal", "image", "both"],
+        help="auto: terminal QR in TTY, PNG with embedded pairing code in non-TTY (default: auto)",
+    )
+    p_login.add_argument("--png-out", help="Path to write QR PNG with embedded pairing code (default: /tmp/gizwits-ai-login-qr.png)")
+    p_login.add_argument("--keep-png", action="store_true", help="Do not delete temporary QR PNG after login finishes")
+    p_login.add_argument("--start-only", action="store_true", help="Create session and output QR/image JSON immediately without blocking")
+    p_login.add_argument("--wait", action="store_true", help="Poll pending login session created by --start-only")
     p_login.add_argument("--timeout", type=int, default=180, help="Max wait seconds (default: 180)")
-    p_login.add_argument("--no-qr-ascii", action="store_true", help="Skip printing ASCII QR to terminal")
+    p_login.add_argument("--no-qr-ascii", action="store_true", help="Alias for --qr-mode image")
     p_login.add_argument("--light-terminal", action="store_true", help="Use non-inverted blocks for light terminal backgrounds")
     p_login.add_argument("--allow-http", action="store_true", help="Allow http:// relay URL (local tests only)")
     p_login.set_defaults(func=cmd_login)

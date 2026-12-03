@@ -3,14 +3,15 @@
 
 Renders:
   1. Compact UTF-8 terminal QR using Unicode half-blocks (▀ ▄ █ and space)
-  2. Standard lossless PNG file using only stdlib `struct` + `zlib`
+  2. Standard lossless PNG file using only stdlib `struct` + `zlib`, with an
+     optional high-contrast pairing code footer rendered directly in the image.
 """
 
 from __future__ import annotations
 
 import struct
 import zlib
-from typing import List, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 # Error correction level -> format bits (ISO/IEC 18004 Table 12)
 EC_FORMAT_BITS = {
@@ -79,6 +80,31 @@ REMAINDER_BITS = {
     14: 3, 15: 3,
 }
 
+# Crisp 5x7 bitmap font for rendering pairing codes directly into PNG images (zero dependencies)
+_FONT_5X7: Dict[str, List[str]] = {
+    "0": ["01110", "10001", "10011", "10101", "11001", "10001", "01110"],
+    "1": ["00100", "01100", "00100", "00100", "00100", "00100", "01110"],
+    "2": ["01110", "10001", "00001", "00110", "01000", "10000", "11111"],
+    "3": ["11110", "00001", "00001", "01110", "00001", "00001", "11110"],
+    "4": ["00010", "00110", "01010", "10010", "11111", "00010", "00010"],
+    "5": ["11111", "10000", "11110", "00001", "00001", "10001", "01110"],
+    "6": ["00110", "01000", "10000", "11110", "10001", "10001", "01110"],
+    "7": ["11111", "00001", "00010", "00100", "01000", "01000", "01000"],
+    "8": ["01110", "10001", "10001", "01110", "10001", "10001", "01110"],
+    "9": ["01110", "10001", "10001", "01111", "00001", "00010", "01100"],
+    "A": ["01110", "10001", "10001", "11111", "10001", "10001", "10001"],
+    "C": ["01110", "10001", "10000", "10000", "10000", "10001", "01110"],
+    "D": ["11100", "10010", "10001", "10001", "10001", "10010", "11100"],
+    "E": ["11111", "10000", "10000", "11110", "10000", "10000", "11111"],
+    "I": ["01110", "00100", "00100", "00100", "00100", "00100", "01110"],
+    "O": ["01110", "10001", "10001", "10001", "10001", "10001", "01110"],
+    "P": ["11110", "10001", "10001", "11110", "10000", "10000", "10000"],
+    "R": ["11110", "10001", "10001", "11110", "10100", "10010", "10001"],
+    ":": ["00000", "00100", "00100", "00000", "00100", "00100", "00000"],
+    "-": ["00000", "00000", "00000", "11111", "00000", "00000", "00000"],
+    " ": ["00000", "00000", "00000", "00000", "00000", "00000", "00000"],
+}
+
 # GF(256) with primitive polynomial x^8 + x^4 + x^3 + x^2 + 1 (0x11D)
 _GF_EXP = [0] * 512
 _GF_LOG = [0] * 256
@@ -126,7 +152,6 @@ def _pick_version(byte_len: int, ec_level: str) -> int:
     for version in range(1, 16):
         total_data = VERSION_EC_TABLE[(version, ec_level)][0]
         count_bits = 8 if version <= 9 else 16
-        # 4-bit mode indicator (0100) + count_bits + 8 * byte_len
         needed_bits = 4 + count_bits + 8 * byte_len
         if needed_bits <= total_data * 8:
             return version
@@ -148,10 +173,8 @@ def _encode_data_codewords(payload: bytes, version: int, ec_level: str) -> List[
         push(b, 8)
 
     cap_bits = total_data * 8
-    # Terminator (up to 4 zero bits)
     term = min(4, cap_bits - len(bits))
     bits.extend([0] * term)
-    # Pad to byte boundary
     while len(bits) % 8 != 0:
         bits.append(0)
 
@@ -244,7 +267,6 @@ def _build_base_matrix(version: int) -> Tuple[List[List[int]], List[List[bool]]]
     place_finder(0, size - 7)
     place_finder(size - 7, 0)
 
-    # Alignment patterns
     coords = ALIGNMENT_COORDS[version]
     for r0 in coords:
         for c0 in coords:
@@ -255,7 +277,6 @@ def _build_base_matrix(version: int) -> Tuple[List[List[int]], List[List[bool]]]
                     val = 1 if (max(abs(dr), abs(dc)) in (0, 2)) else 0
                     set_fn(r0 + dr, c0 + dc, val)
 
-    # Timing patterns
     for i in range(8, size - 8):
         bit = 1 if i % 2 == 0 else 0
         if not reserved[6][i]:
@@ -263,10 +284,8 @@ def _build_base_matrix(version: int) -> Tuple[List[List[int]], List[List[bool]]]
         if not reserved[i][6]:
             set_fn(i, 6, bit)
 
-    # Dark module
     set_fn(4 * version + 9, 8, 1)
 
-    # Reserve format info areas
     for i in range(9):
         if not reserved[8][i]:
             reserved[8][i] = True
@@ -276,7 +295,6 @@ def _build_base_matrix(version: int) -> Tuple[List[List[int]], List[List[bool]]]
         reserved[8][size - 1 - i] = True
         reserved[size - 1 - i][8] = True
 
-    # Version information blocks for Version >= 7
     if version >= 7:
         vbits = _version_bits(version)
         for i in range(18):
@@ -329,7 +347,6 @@ def _mask_condition(mask: int, r: int, c: int) -> bool:
 def _apply_format_info(mat: List[List[int]], ec_level: str, mask: int) -> None:
     size = len(mat)
     fbits = _format_bits(ec_level, mask)
-    # Bit 14 is MSB, Bit 0 is LSB
     top_left_coords = [
         (8, 0), (8, 1), (8, 2), (8, 3), (8, 4), (8, 5), (8, 7), (8, 8),
         (7, 8), (5, 8), (4, 8), (3, 8), (2, 8), (1, 8), (0, 8),
@@ -351,8 +368,6 @@ def _apply_format_info(mat: List[List[int]], ec_level: str, mask: int) -> None:
 def _penalty_score(mat: List[List[int]]) -> int:
     size = len(mat)
     score = 0
-
-    # Rule 1: runs of 5+ same-color modules
     for line_iter in (
         (mat[r] for r in range(size)),
         ([mat[r][c] for r in range(size)] for c in range(size)),
@@ -369,7 +384,6 @@ def _penalty_score(mat: List[List[int]]) -> int:
             if run >= 5:
                 score += run - 2
 
-    # Rule 2: 2x2 blocks
     for r in range(size - 1):
         row0 = mat[r]
         row1 = mat[r + 1]
@@ -378,7 +392,6 @@ def _penalty_score(mat: List[List[int]]) -> int:
             if v == row0[c + 1] == row1[c] == row1[c + 1]:
                 score += 3
 
-    # Rule 3: finder-like patterns 10111010000 or 00001011101
     pat1 = [1, 0, 1, 1, 1, 0, 1, 0, 0, 0, 0]
     pat2 = [0, 0, 0, 0, 1, 0, 1, 1, 1, 0, 1]
     for r in range(size):
@@ -394,7 +407,6 @@ def _penalty_score(mat: List[List[int]]) -> int:
             if seg == pat1 or seg == pat2:
                 score += 40
 
-    # Rule 4: dark module balance
     dark = sum(sum(row) for row in mat)
     total = size * size
     pct = (dark * 100) / total
@@ -437,14 +449,7 @@ def encode_qr(text: str, ec_level: str = "M") -> List[List[int]]:
 
 
 def render_terminal_qr(matrix: Sequence[Sequence[int]], border: int = 2, invert: bool = True) -> str:
-    """Render QR matrix compactly using Unicode half-blocks (2 rows per text line).
-
-    `invert=True` draws dark QR modules on bright background in dark-theme terminals
-    by painting white blocks for light modules and spaces for dark modules (high contrast!).
-    Wait: standard QR scanners handle white-on-black OR black-on-white poorly if quiet zone
-    isn't bright. Using white Unicode blocks for light modules (invert=True) produces a
-    genuine white quiet zone + black modules on dark terminals!
-    """
+    """Render QR matrix compactly using Unicode half-blocks (2 rows per text line)."""
     size = len(matrix)
     padded_size = size + 2 * border
     grid = [[0] * padded_size for _ in range(padded_size)]
@@ -461,7 +466,6 @@ def render_terminal_qr(matrix: Sequence[Sequence[int]], border: int = 2, invert:
             top = row_top[c]
             bot = row_bot[c]
             if invert:
-                # 1 = dark module (empty space on dark terminal), 0 = light module (bright block)
                 top = 1 - top
                 bot = 1 - bot
             if top and bot:
@@ -476,37 +480,124 @@ def render_terminal_qr(matrix: Sequence[Sequence[int]], border: int = 2, invert:
     return "\n".join(lines)
 
 
-def write_qr_png(matrix: Sequence[Sequence[int]], path: str, scale: int = 8, border: int = 4) -> None:
-    """Write a crisp 1-bit-equivalent grayscale PNG using Python stdlib only."""
+def _draw_bitmap_text(
+    canvas: List[bytearray],
+    text: str,
+    y_top: int,
+    px_scale: int,
+    color: int = 20,
+    char_gap: int = 2,
+) -> None:
+    """Draw centered uppercase ASCII / digit text onto an 8-bit grayscale canvas."""
+    width = len(canvas[0])
+    glyphs = [_FONT_5X7.get(ch, _FONT_5X7[" "]) for ch in text.upper()]
+    if not glyphs:
+        return
+    char_w = 5 * px_scale
+    gap_w = char_gap * px_scale
+    total_w = len(glyphs) * char_w + (len(glyphs) - 1) * gap_w
+    x_start = max(0, (width - total_w) // 2)
+
+    for gi, glyph in enumerate(glyphs):
+        gx = x_start + gi * (char_w + gap_w)
+        for gr, row_bits in enumerate(glyph):
+            for gc, bit in enumerate(row_bits):
+                if bit != "1":
+                    continue
+                for dy in range(px_scale):
+                    py = y_top + gr * px_scale + dy
+                    if 0 <= py < len(canvas):
+                        row = canvas[py]
+                        for dx in range(px_scale):
+                            px = gx + gc * px_scale + dx
+                            if 0 <= px < width:
+                                row[px] = color
+
+
+def write_qr_png(
+    matrix: Sequence[Sequence[int]],
+    path: str,
+    scale: int = 8,
+    border: int = 4,
+    pair_code: Optional[str] = None,
+) -> Tuple[int, int]:
+    """Write a crisp grayscale PNG using Python stdlib only.
+
+    When `pair_code` is provided (e.g. "4829"), appends a clean white card footer
+    below the QR quiet zone displaying `PAIR CODE` and large high-contrast digits
+    so users scanning the image see both QR and pairing code at a glance.
+    Returns `(width, height)` in pixels.
+    """
     size = len(matrix)
-    total = (size + 2 * border) * scale
+    qr_dim = (size + 2 * border) * scale
+    width = qr_dim
+
+    clean_pair = "".join(ch for ch in (pair_code or "") if ch.isalnum())
+    if clean_pair:
+        # Label row ("PAIR CODE") + large digit row ("4 8 2 9") with generous padding
+        label_scale = max(2, min(4, width // 110))
+        digit_scale = max(4, min(9, width // 55))
+        pad_top = max(14, scale * 2)
+        pad_mid = max(12, scale * 2)
+        pad_bot = max(20, scale * 3)
+        footer_h = 2 + pad_top + (7 * label_scale) + pad_mid + (7 * digit_scale) + pad_bot
+    else:
+        label_scale = 0
+        digit_scale = 0
+        pad_top = pad_mid = pad_bot = 0
+        footer_h = 0
+
+    height = qr_dim + footer_h
+    canvas: List[bytearray] = [bytearray([255]) * width for _ in range(height)]
+
+    # Draw QR modules
+    for r in range(size):
+        row_m = matrix[r]
+        py0 = (r + border) * scale
+        for c in range(size):
+            if row_m[c] == 1:
+                px0 = (c + border) * scale
+                for dy in range(scale):
+                    canvas[py0 + dy][px0 : px0 + scale] = b"\x00" * scale
+
+    # Draw pairing code footer below quiet zone
+    if clean_pair:
+        divider_y = qr_dim
+        margin = max(16, border * scale)
+        for dx in range(margin, width - margin):
+            canvas[divider_y][dx] = 215
+            canvas[divider_y + 1][dx] = 215
+
+        label_y = divider_y + 2 + pad_top
+        _draw_bitmap_text(canvas, "PAIR CODE", label_y, px_scale=label_scale, color=100, char_gap=2)
+
+        spaced_digits = " ".join(clean_pair)
+        digit_y = label_y + 7 * label_scale + pad_mid
+        _draw_bitmap_text(canvas, spaced_digits, digit_y, px_scale=digit_scale, color=15, char_gap=2)
+
     raw_rows = bytearray()
-    for pr in range(total):
-        mr = (pr // scale) - border
+    for row in canvas:
         raw_rows.append(0)  # PNG filter type 0 (None)
-        if 0 <= mr < size:
-            row = matrix[mr]
-            for pc in range(total):
-                mc = (pc // scale) - border
-                dark = (0 <= mc < size) and (row[mc] == 1)
-                raw_rows.append(0 if dark else 255)
-        else:
-            raw_rows.extend(b"\xff" * total)
+        raw_rows.extend(row)
 
     def chunk(tag: bytes, data: bytes) -> bytes:
         crc = zlib.crc32(tag + data) & 0xFFFFFFFF
         return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
 
-    ihdr = struct.pack(">IIBBBBB", total, total, 8, 0, 0, 0, 0)  # 8-bit grayscale
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0)
     idat = zlib.compress(bytes(raw_rows), level=9)
     png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b"")
     with open(path, "wb") as f:
         f.write(png)
+    return width, height
 
 
 if __name__ == "__main__":
     import sys
 
     sample = sys.argv[1] if len(sys.argv) > 1 else "https://example.com"
+    code = sys.argv[2] if len(sys.argv) > 2 else None
     m = encode_qr(sample)
     print(render_terminal_qr(m))
+    if len(sys.argv) > 3:
+        write_qr_png(m, sys.argv[3], pair_code=code)

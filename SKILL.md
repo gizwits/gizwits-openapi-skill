@@ -26,15 +26,25 @@ description: 调用机智云（Gizwits）官方 OpenAPI（62 个接口全覆盖�
 python3 scripts/giz_cli.py status
 ```
 
-若 `logged_in` 为 `false`，或任意命令返回退出码 `2`（`NOT_LOGGED_IN` / `AUTH_EXPIRED`，对应官方错误码 `9004` / `9006`），立即发起扫码登录：
+若 `logged_in` 为 `false`，或任意命令返回退出码 `2`（`NOT_LOGGED_IN` / `AUTH_EXPIRED`，对应官方错误码 `9004` / `9006`），按当前运行环境选择合适的二维码输出方式发起登录：
 
-```bash
-python3 scripts/giz_cli.py login --client-name "AI Assistant"
-```
-
-- 命令会在终端打印二维码（同时导出 `/tmp/gizwits-ai-login-qr.png`），并在二维码下方输出 **4 位数字配对码**。
-- 提示用户：**打开 Gizwits iOS DemoApp → 设备页右上角「扫一扫」→ 核对请求端信息并输入 4 位配对码 → 点击「确认授权给 AI」**。
-- 确认后 CLI 自动本地解密并落盘，只输出脱敏的 `server`、`app_id`、`uid_masked`。
+- **命令行 / 终端对话环境（推荐用字符二维码）**：
+  ```bash
+  python3 scripts/giz_cli.py login --start-only --qr-mode terminal --client-name "AI Assistant"
+  ```
+  - 立刻返回 JSON（含 `qr_terminal` 与 `pair_code`，**不暴露密钥**）。
+  - 将 `qr_terminal` 原样放进等宽代码块发给用户，并在下方醒目写出 **4 位配对码**，提示用户打开 **Gizwits iOS DemoApp → 设备页右上角「扫一扫」→ 输入 4 位配对码 → 点击「确认授权给 AI」**。
+- **图形界面 / 支持图片展示的聊天环境（推荐用含配对码的 PNG 图片）**：
+  ```bash
+  python3 scripts/giz_cli.py login --start-only --qr-mode image --client-name "AI Assistant"
+  ```
+  - 立刻生成 PNG 图片（默认 `/tmp/gizwits-ai-login-qr.png`），**图片底部已自带大号 4 位 `PAIR CODE`**，直接把图片展示给用户扫码并输入图中的配对码即可。
+- **展示二维码后，等待手机端确认**：
+  ```bash
+  python3 scripts/giz_cli.py login --wait
+  ```
+  - 确认后 CLI 自动本地解密并落盘至 `~/.config/gizwits-skill/credentials.json`（`0600`），同时自动清理临时会话与临时二维码图片，只返回脱敏后的 `server`、`app_id`、`uid_masked`。
+- **用户直接在本地终端手动执行**：直接运行 `python3 scripts/giz_cli.py login`（`--qr-mode auto` 会自动识别 TTY 命令行直接打印字符二维码并阻塞等待；浅色终端可加 `--light-terminal`）。
 
 ### 2. 高频快捷命令
 
